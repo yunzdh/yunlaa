@@ -55,6 +55,7 @@ import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridView
+import android.widget.ImageView
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -3021,8 +3022,8 @@ $proceed
             setRequestProperty("User-Agent", defaultUa)
         }
         try {
-            if (conn.responseCode != 200) return emptyList()
-            conn.inputStream.bufferedReader().use { it.readText() }
+            if (conn.responseCode != 200) ""
+            else conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
         }

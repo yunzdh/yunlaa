@@ -13,7 +13,6 @@ import android.webkit.MimeTypeMap
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import android.webkit.URLUtil
 
 /**
  * 基于系统 DownloadManager 的下载封装。
@@ -275,7 +274,7 @@ object DownloadHelper {
                 instanceFollowRedirects = true
                 if (!ua.isNullOrBlank()) setRequestProperty("User-Agent", ua)
                 if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
-                if (URLUtil.guessContentType(url) == null) setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept", "*/*")
             }
             try {
                 if (conn.responseCode != 200) return null
