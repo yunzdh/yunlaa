@@ -90,6 +90,17 @@ class Store private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "cloud.db"
 
     fun bookmarks(): List<Entry> = query("bookmarks", 2000)
 
+    /** 地址栏星标用：O(1) 主键查找，避免为判断「是否已收藏」把整表读出来 */
+    fun hasBookmark(url: String): Boolean = try {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM bookmarks WHERE url=? LIMIT 1", arrayOf(url)
+        ).use { c -> c.moveToFirst() }
+    } catch (_: Exception) {
+        false
+    }
+
+    fun removeBookmark(url: String) = remove("bookmarks", url)
+
     fun addBookmark(title: String, url: String) {
         try {
             val cv = ContentValues().apply {

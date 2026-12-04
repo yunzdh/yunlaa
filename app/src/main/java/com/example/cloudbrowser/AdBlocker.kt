@@ -261,7 +261,9 @@ object AdBlocker {
                             parseRule(raw)?.let { set.add(it) }
                         }
                     }
-                    if (set.size < 100) throw IllegalStateException("empty list")
+                    // 空列表才失败：订阅源里可能本来就是一份很小的自定义规则集，
+                    // 强制 ≥100 条会把这类合法源全部拒掉
+                    if (set.isEmpty()) throw IllegalStateException("empty list")
                     // 先写临时文件再改名，避免写一半被读到
                     val dir = app.filesDir
                     val tmp = File(dir, "$SUB_FILE.tmp")

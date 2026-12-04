@@ -25,10 +25,16 @@
                 android:layout_marginStart="6dp" android:background="@drawable/bg_urlbar"
                 android:hint="搜索或输入网址" android:imeOptions="actionGo"
                 android:inputType="textUri" android:maxLines="1"
-                android:paddingStart="18dp" android:paddingEnd="18dp"
+                android:paddingStart="18dp" android:paddingEnd="14dp"
                 android:textSize="15sp" android:textColor="@color/text_primary"
                 android:textColorHint="@color/text_muted"
                 android:importantForAutofill="no" />
+
+            <ImageView android:id="@+id/btnStar"
+                android:layout_width="42dp" android:layout_height="42dp"
+                android:padding="9dp" android:src="@drawable/ic_star"
+                android:contentDescription="收藏"
+                android:visibility="gone" />
         </LinearLayout>
 
         <ProgressBar android:id="@+id/progress" style="?android:attr/progressBarStyleHorizontal"

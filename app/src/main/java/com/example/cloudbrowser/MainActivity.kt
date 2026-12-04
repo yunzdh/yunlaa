@@ -85,6 +85,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var container: GestureFrameLayout
     private lateinit var urlBar: EditText
+    private lateinit var starBtn: ImageView
     private lateinit var topBar: View
     private lateinit var bottomBar: View
     private lateinit var progress: ProgressBar
@@ -121,6 +122,22 @@ class MainActivity : AppCompatActivity() {
 
     private val docStartSupported: Boolean by lazy {
         WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+    }
+
+    /** 系统深色（跟随系统模式用） */
+    private fun isSystemDark(): Boolean =
+        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+    /** 夜间模式最终状态：手动开关，或「跟随系统」且系统当前是深色 */
+    private fun nightOn(): Boolean =
+        prefs.getBoolean("night", false) ||
+            (prefs.getBoolean("night_auto", false) && isSystemDark())
+
+    /** WebView 108+ 有原生算法暗色（对图片的处理是正确的）；
+     *  反色滤镜只作为老 WebView 的兜底——两者同时生效会把图片反成负片 */
+    private val algoDarkSupported: Boolean by lazy {
+        WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
     }
 
     /** 每个标签的附加状态，挂在 WebView.tag 上 */
@@ -166,17 +183,15 @@ class MainActivity : AppCompatActivity() {
     /** 本次运行期间用户选择「仍然继续」的证书异常主机（不持久化） */
     private val sslAllowedHosts = HashSet<String>()
 
-    // 网页内 blob: 下载：一次性令牌 + 专用桥，网页即使看到桥也无法随意写文件
+    // 网页内 blob: 下载：令牌 → 请求 的映射，支持多个 blob 下载并发（单槽位会互相顶掉）
     private class BlobReq(val token: String, val name: String, val mime: String)
 
-    private val pendingBlob = java.util.concurrent.atomic.AtomicReference<BlobReq?>(null)
+    private val pendingBlob = java.util.concurrent.ConcurrentHashMap<String, BlobReq>()
 
     private val blobBridge = object {
         @JavascriptInterface
         fun save(token: String, base64: String) {
-            val req = pendingBlob.get()
-            if (req == null || req.token != token) return
-            pendingBlob.set(null)
+            val req = pendingBlob.remove(token) ?: return
             try {
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
                 val uri = DownloadHelper.saveBytes(applicationContext, req.name, req.mime, bytes)
@@ -188,9 +203,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun fail(token: String, why: String) {
-            val req = pendingBlob.get()
-            if (req == null || req.token != token) return
-            pendingBlob.set(null)
+            pendingBlob.remove(token) ?: return
             runOnUiThread { toast(if (why == "too_big") "文件太大，暂不支持从网页内保存" else "保存失败") }
         }
     }
@@ -223,6 +236,10 @@ class MainActivity : AppCompatActivity() {
     private val permSession = HashSet<String>()
 
     private var suggestPopup: ListPopupWindow? = null
+
+    /** 标签状态落盘池：onStop 时序列化写盘在后台跑，避免主线程卡顿 */
+    private val tabSavePool = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var activityDestroyed = false
 
     /** 可选：把 Mozilla Readability.js 放进 assets，阅读模式会优先用它 */
     private val readabilitySrc: String? by lazy {
@@ -465,6 +482,14 @@ class MainActivity : AppCompatActivity() {
         tabCount = findViewById(R.id.tabCount)
         pullHint = findViewById(R.id.pullHint)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
+        starBtn = findViewById(R.id.btnStar)
+
+        // 地址栏星标：单击快速收藏 / 取消，长按弹出完整对话框（可同时放主页）
+        starBtn.setOnClickListener { toggleStarFromBar() }
+        starBtn.setOnLongClickListener {
+            addBookmark()
+            true
+        }
 
         urlBar.setOnEditorActionListener { _, id, e ->
             if (id == EditorInfo.IME_ACTION_GO ||
@@ -555,6 +580,17 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         urlFromIntent(intent)?.let { addTab(it) }
+    }
+
+    /** 跟随系统的夜间模式：系统深浅切换时实时重配色（manifest 已声明处理 uiMode） */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!::web.isInitialized) return
+        applyChrome()
+        tabs.forEach { w ->
+            applyNight(w, nightOn())
+            if (!algoDarkSupported && nightOn()) w.evaluateJavascript(DARK_ON_JS, null)
+        }
     }
 
     private fun isWebUrl(u: String): Boolean =
@@ -687,7 +723,10 @@ class MainActivity : AppCompatActivity() {
             }
             netCallbackRegistered = false
         }
-        saveTabs()
+        // 序列化 + 写盘挪到后台线程：多标签时主线程一次性 marshal 全部状态会卡顿
+        tabSavePool.execute {
+            if (!activityDestroyed) runCatching { saveTabs() }
+        }
         // 退到后台：暂停所有页面的 JS 定时器省电；正在放音乐 / 视频时不动，避免打断播放
         if (::web.isInitialized && !isMusicActive()) web.pauseTimers()
     }
@@ -704,6 +743,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activityDestroyed = true
+        tabSavePool.shutdown()
         tabs.forEach { it.destroy() }
         tabs.clear()
         deleteIncognitoProfile()
@@ -1011,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildErrorHtml(url: String, title: String, hint: String, ssl: Boolean): String {
-        val night = prefs.getBoolean("night", false)
+        val night = nightOn()
         val bg = if (night) "#0e1621" else "#eaf6ff"
         val fg = if (night) "#e6edf3" else "#1f4e79"
         val acc = if (night) "#5aa7e8" else "#2f7fd0"
@@ -1252,6 +1293,7 @@ $proceed
         val rows = listOf(
             "设为默认浏览器" to
                 (if (isDefaultBrowser()) "当前已是默认浏览器 ✓" else "当前不是默认，点击设置"),
+            "夜间模式" to nightModeState() + " · 点击在 关闭 / 跟随系统 / 常开 之间切换",
             "系统默认应用设置" to "手动到系统里选择默认浏览器",
             "第三方 Cookie" to
                 (if (tp) "已允许（部分网站登录需要）· 点击关闭" else "已禁止（更私密，可能影响登录）· 点击开启"),
@@ -1278,15 +1320,16 @@ $proceed
             .setAdapter(adapter) { _, which ->
                 when (which) {
                     0 -> requestDefaultBrowser()
-                    1 -> openDefaultAppsSettings()
-                    2 -> {
+                    1 -> cycleNightMode()
+                    2 -> openDefaultAppsSettings()
+                    3 -> {
                         prefs.edit().putBoolean("tp_cookies", !tp).apply()
                         tabs.forEach { applyThirdPartyCookies(it) }
                         toast(if (tp) "已禁止第三方 Cookie，刷新页面后生效" else "已允许第三方 Cookie")
                         showSettings()
                     }
-                    3 -> showClearDataDialog()
-                    4 -> if (geoMemoryCount() > 0) {
+                    4 -> showClearDataDialog()
+                    5 -> if (geoMemoryCount() > 0) {
                         AlertDialog.Builder(this)
                             .setMessage("清除所有站点的权限记录？之后这些网站再请求位置 / 摄像头 / 麦克风会重新询问。")
                             .setPositiveButton("清除") { _, _ -> clearGeoMemory() }
@@ -1295,7 +1338,7 @@ $proceed
                     } else {
                         toast("没有需要清除的记录")
                     }
-                    5 -> {
+                    6 -> {
                         toast("正在下载规则…")
                         AdBlocker.updateSubscription(this, null) { r ->
                             runOnUiThread {
@@ -1304,8 +1347,8 @@ $proceed
                             }
                         }
                     }
-                    6 -> exportLauncher.launch("cloud-bookmarks.html")
-                    7 -> importLauncher.launch(arrayOf("text/html", "*/*"))
+                    7 -> exportLauncher.launch("cloud-bookmarks.html")
+                    8 -> importLauncher.launch(arrayOf("text/html", "*/*"))
                 }
             }
             .setNegativeButton("关闭", null)
@@ -1344,7 +1387,7 @@ $proceed
             javaScriptCanOpenWindowsAutomatically = true
             blockNetworkImage = prefs.getBoolean("noimage", false)
         }
-        applyNight(w, prefs.getBoolean("night", false))
+        applyNight(w, nightOn())
         applyUA(w)
         applyThirdPartyCookies(w)
         applyDocStartScripts(w)
@@ -1436,7 +1479,8 @@ $proceed
                 // 错误页（以及刚失败、即将换成错误页的那一次加载）不记历史、不跑脚本、不反色
                 if (state.onErrorPage || state.errorLoading) return
                 state.loaded = true
-                if (prefs.getBoolean("night", false)) v.evaluateJavascript(DARK_ON_JS, null)
+                if (v === web) updateStarIcon()
+                if (nightOn() && !algoDarkSupported) v.evaluateJavascript(DARK_ON_JS, null)
                 if (url != home) {
                     val us = parseUserScript()
                     // 支持 document-start 的系统上，@run-at document-start 的脚本已在页面创建时注入
@@ -1458,6 +1502,7 @@ $proceed
                 if (v === web && !urlBar.hasFocus()) {
                     urlBar.setText(url)
                     updateChrome(url)
+                    updateStarIcon()
                     syncGestureState()
                 }
             }
@@ -1736,6 +1781,7 @@ $proceed
         }
         val u = w.url ?: pending
         urlBar.setText(if (u == null || u == home) "" else u)
+        updateStarIcon()
         progress.visibility = if (w.progress in 1..99) View.VISIBLE else View.GONE
         tabCount.text = tabs.size.toString()
         applyChrome()
@@ -1918,18 +1964,63 @@ $proceed
     }
 
     private fun showImageMenu(img: String) {
-        val items = arrayOf("查看图片", "复制图片地址", "下载图片", "分享图片地址")
+        val items = arrayOf("查看图片", "复制图片地址", "保存图片到相册", "下载图片", "分享图片地址")
         AlertDialog.Builder(this)
             .setItems(items) { _, i ->
                 when (i) {
                     0 -> addTab(img, incognito = st(web).incognito)
                     1 -> copyText(img)
-                    2 -> downloadFile(img, null, null, null)
-                    3 -> shareText(img)
+                    2 -> saveImageToGallery(img)
+                    3 -> downloadFile(img, null, null, null)
+                    4 -> shareText(img)
                 }
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /** 长按图片 → 存相册（Pictures/CloudBrowser，图库可见）。data: 直接解码；http(s) 带 Cookie 拉取 */
+    private fun saveImageToGallery(url: String) {
+        toast("正在保存图片…")
+        Thread {
+            val ok = runCatching {
+                when {
+                    url.startsWith("data:", true) -> {
+                        val d = DownloadHelper.decodeDataUrl(url) ?: error("bad data url")
+                        val name = "img_${System.currentTimeMillis()}.${extFor(d.first)}"
+                        DownloadHelper.saveMedia(applicationContext, name, d.first, d.second, "image") != null
+                    }
+                    isWebUrl(url) -> {
+                        val cookie = try { cookieMgr(web).getCookie(url) } catch (_: Exception) { null }
+                        val bytes = DownloadHelper.fetch(url, web.settings.userAgentString, cookie)
+                            ?: error("拉取失败")
+                        val mime = sniffImageMime(bytes)
+                        val name = "img_${System.currentTimeMillis()}.${extFor(mime)}"
+                        DownloadHelper.saveMedia(applicationContext, name, mime, bytes, "image") != null
+                    }
+                    else -> error("不支持的链接")
+                }
+            }.isSuccess
+            runOnUiThread { toast(if (ok) "已保存到相册" else "保存失败") }
+        }.start()
+    }
+
+    private fun extFor(mime: String): String = when (mime) {
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/gif" -> "gif"
+        else -> "jpg"
+    }
+
+    /** 服务器不报 MIME 时按魔数嗅探 */
+    private fun sniffImageMime(b: ByteArray): String = when {
+        b.size > 3 && b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() -> "image/jpeg"
+        b.size > 8 && b[0] == 0x89.toByte() && b[1] == 0x50.toByte() &&
+            b[2] == 0x4E.toByte() && b[3] == 0x47.toByte() -> "image/png"
+        b.size > 5 && String(b, 0, 4, Charsets.US_ASCII) == "GIF8" -> "image/gif"
+        b.size > 11 && String(b, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(b, 8, 4, Charsets.US_ASCII) == "WEBP" -> "image/webp"
+        else -> "image/jpeg"
     }
 
     private fun copyText(text: String) {
@@ -2017,7 +2108,7 @@ $proceed
     private fun downloadBlob(w: WebView, url: String, disposition: String?, mime: String?) {
         val m = mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val token = java.util.UUID.randomUUID().toString()
-        pendingBlob.set(BlobReq(token, DownloadHelper.nameFor(disposition, m, url), m))
+        pendingBlob[token] = BlobReq(token, DownloadHelper.nameFor(disposition, m, url), m)
         val js = """
             (function(){
               var T='$token';
@@ -2146,7 +2237,7 @@ $proceed
     private class ToolItem(val icon: String, val label: String, val action: () -> Unit)
 
     private fun toolItems(): List<ToolItem> = listOf(
-        ToolItem("🌙", if (prefs.getBoolean("night", false)) "日间" else "夜间") { toggleNight() },
+        ToolItem("🌙", if (nightOn()) "日间" else "夜间") { toggleNight() },
         ToolItem("⭐", "书签") { showList("书签", "bookmarks") },
         ToolItem("🕐", "历史") { showList("历史记录", "history") },
         ToolItem("⬇", "下载") { showDownloads() },
@@ -2167,7 +2258,7 @@ $proceed
     )
 
     private fun showToolSheet() {
-        val night = prefs.getBoolean("night", false)
+        val night = nightOn()
         val items = toolItems()
 
         val rows = (items.size + 4) / 5
@@ -2426,7 +2517,7 @@ $proceed
         if (!docStartSupported) return
         try {
             val rules = setOf("*")
-            if (prefs.getBoolean("night", false)) {
+            if (nightOn() && !algoDarkSupported) {
                 s.scripts.add(WebViewCompat.addDocumentStartJavaScript(w, DARK_START_JS, rules))
             }
             if (adblockOn) {
@@ -2466,7 +2557,7 @@ $proceed
     // ───────────── 外壳配色（夜间模式） ─────────────
 
     private fun applyChrome() {
-        val night = prefs.getBoolean("night", false)
+        val night = nightOn()
         // 无痕标签：顶栏、地址栏、状态栏用深色，一眼能看出当前是无痕
         val incog = ::web.isInitialized && st(web).incognito
         val dark = night || incog
@@ -2598,14 +2689,42 @@ $proceed
         toast(if (on) "无图模式已开" else "已显示图片")
     }
 
+    private fun nightModeState(): String = when {
+        prefs.getBoolean("night", false) -> "已开启"
+        prefs.getBoolean("night_auto", false) -> "跟随系统"
+        else -> "已关闭"
+    }
+
+    /** 设置里循环切换：关闭 → 跟随系统 → 常开 → 关闭 */
+    private fun cycleNightMode() {
+        when {
+            prefs.getBoolean("night", false) ->
+                prefs.edit().putBoolean("night", false).putBoolean("night_auto", true).apply()
+            prefs.getBoolean("night_auto", false) ->
+                prefs.edit().putBoolean("night_auto", false).putBoolean("night", true).apply()
+            else -> prefs.edit().putBoolean("night_auto", true).apply()
+        }
+        applyChrome()
+        tabs.forEach { w ->
+            applyNight(w, nightOn())
+            applyDocStartScripts(w)
+            if (!algoDarkSupported) {
+                w.evaluateJavascript(if (nightOn()) DARK_ON_JS else DARK_OFF_JS, null)
+            }
+        }
+        toast("夜间模式：${nightModeState()}")
+    }
+
     private fun toggleNight() {
         val on = !prefs.getBoolean("night", false)
         prefs.edit().putBoolean("night", on).apply()
-        val js = if (on) DARK_ON_JS else DARK_OFF_JS
         tabs.forEach { w ->
             applyNight(w, on)
             applyDocStartScripts(w)
-            w.evaluateJavascript(js, null)
+            // 原生算法暗色接管时不再叠反色滤镜，否则图片会变负片
+            if (!algoDarkSupported) {
+                w.evaluateJavascript(if (on) DARK_ON_JS else DARK_OFF_JS, null)
+            }
         }
         applyChrome()
         toast(if (on) "夜间模式已开" else "夜间模式已关")
@@ -2691,6 +2810,44 @@ $proceed
         Store.get(this).addBookmark(clean(title), clean(url))
     }
 
+    // ───────────── 地址栏星标 ─────────────
+
+    /** 星标状态跟随当前页面：主页 / 非 http(s) 隐藏，网页显示已收藏（实心金星）或未收藏（空心） */
+    private fun updateStarIcon() {
+        if (!::web.isInitialized) return
+        val u = web.url
+        if (u == null || u == home || !isWebUrl(u)) {
+            starBtn.visibility = View.GONE
+            return
+        }
+        starBtn.visibility = View.VISIBLE
+        Thread {
+            val marked = Store.get(this).hasBookmark(u)
+            runOnUiThread {
+                if (web.url != u) return@runOnUiThread // 标签已切走，丢弃过期结果
+                starBtn.setImageResource(if (marked) R.drawable.ic_star_filled else R.drawable.ic_star)
+                starBtn.imageTintList = android.content.res.ColorStateList.valueOf(
+                    if (marked) 0xFFFFC107.toInt()
+                    else if (nightOn()) 0xFF8FB6D9.toInt() else 0xFF2F7FD0.toInt()
+                )
+            }
+        }.start()
+    }
+
+    /** 地址栏星标单击：快速收藏 / 取消（仅书签；长按才有「同时放主页」选项） */
+    private fun toggleStarFromBar() {
+        val u = web.url ?: return
+        if (u == home || !isWebUrl(u)) return toast("当前页面无法收藏")
+        if (Store.get(this).hasBookmark(u)) {
+            Store.get(this).removeBookmark(u)
+            toast("已移除书签")
+        } else {
+            saveBookmark(web.title?.takeIf { it.isNotBlank() } ?: u, u)
+            toast("已添加书签 ☁")
+        }
+        updateStarIcon()
+    }
+
     /** 加书签时询问：是否同时在主页放一个入口 */
     private fun addBookmark() {
         val url = web.url ?: return
@@ -2704,10 +2861,12 @@ $proceed
                 saveBookmark(title, url)
                 addShortcut(title, url)
                 reloadHomeTabs()
+                updateStarIcon()
                 toast("已加书签并放到主页")
             }
             .setNeutralButton("仅书签") { _, _ ->
                 saveBookmark(title, url)
+                updateStarIcon()
                 toast("已添加书签 ☁")
             }
             .setNegativeButton("取消", null)
@@ -2777,41 +2936,115 @@ $proceed
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                // 只有用户正在输入（地址栏有焦点）才弹联想；代码设置地址时不弹
-                if (urlBar.hasFocus()) showSuggestions(s?.toString().orEmpty())
+                if (!urlBar.hasFocus()) return
+                // 防抖：停顿 260ms 才查，按键连打不会每键一次查库 + 发请求
+                suggestHandler.removeCallbacks(suggestRunnable)
+                suggestHandler.postDelayed(suggestRunnable, 260)
             }
         })
         urlBar.setOnFocusChangeListener { _, focused ->
-            if (focused) urlBar.post { urlBar.selectAll() } else suggestPopup?.dismiss()
+            if (focused) urlBar.post { urlBar.selectAll() } else {
+                suggestHandler.removeCallbacks(suggestRunnable)
+                suggestPopup?.dismiss()
+            }
         }
     }
 
-    private fun showSuggestions(q: String) {
-        val text = q.trim()
-        if (text.isEmpty()) {
+    private val suggestHandler = Handler(Looper.getMainLooper())
+    private val suggestRunnable = object : Runnable {
+        override fun run() = doSuggest(urlBar.text.toString().trim())
+    }
+
+    /** 联想入口：本地（历史/ bookmark）先出，条数不够再补引擎联想，全部后台线程 */
+    private fun doSuggest(q: String) {
+        if (q.isEmpty()) {
             suggestPopup?.dismiss()
             return
         }
-        val items = Store.get(this).suggest(text, 6)
-        if (items.isEmpty()) {
+        val seq = ++suggestSeq
+        val engineUrl = engineSuggestUrl(q)
+        Thread {
+            val local = Store.get(this@MainActivity).suggest(q, 4)
+            val extra = if (local.size >= 5 || engineUrl == null) emptyList()
+            else fetchEngineSuggest(engineUrl)
+            runOnUiThread { renderSuggestions(seq, q, local, engineUrl != null, extra) }
+        }.start()
+    }
+
+    private var suggestSeq = 0
+
+    private fun renderSuggestions(
+        seq: Int, q: String, local: List<Store.Entry>,
+        hasEngine: Boolean, extra: List<String>
+    ) {
+        if (seq != suggestSeq || !urlBar.hasFocus()) return // 过期结果 / 已失焦
+        val rows = ArrayList<Pair<String, String>>()
+        local.forEach { rows.add((it.title.ifBlank { "" } + "\n") + it.url to it.url) }
+        if (hasEngine) {
+            extra.forEach { s -> rows.add("$s\n${engineName()} 搜索" to searchUrl(s)) }
+        }
+        if (rows.isEmpty()) {
             suggestPopup?.dismiss()
             return
         }
-        val labels = items.map { (if (it.title.isBlank()) "" else it.title + "\n") + it.url }
         val p = suggestPopup ?: ListPopupWindow(this).also {
             it.setAnchorView(urlBar)
             it.setModal(false)
             it.setInputMethodMode(ListPopupWindow.INPUT_METHOD_NEEDED)
             suggestPopup = it
         }
-        p.setAdapter(ArrayAdapter(this, android.R.layout.simple_list_item_1, labels))
+        p.setAdapter(
+            ArrayAdapter(this, android.R.layout.simple_list_item_1, rows.map { it.first })
+        )
         p.setOnItemClickListener { _, _, i, _ ->
             p.dismiss()
             hideKeyboard()
-            open(items[i].url)
+            open(rows[i].second)
         }
         p.setWidth(urlBar.width)
         p.show()
+    }
+
+    /** 引擎联想接口；不支持的引擎返回 null（渲染时会退回纯本地） */
+    private fun engineSuggestUrl(q: String): String? = when (prefs.getString("engine", "baidu")) {
+        "baidu" -> "https://suggest.baidu.com/su?wd=${java.net.URLEncoder.encode(q, "UTF-8")}&cb=cb"
+        "ddg" -> "https://duckduckgo.com/ac/?q=${java.net.URLEncoder.encode(q, "UTF-8")}&type=list"
+        else -> null
+    }
+
+    /** 后台拉引擎联想；任何失败都安静地返回空列表，不打扰输入 */
+    private fun fetchEngineSuggest(url: String): List<String> = try {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 4000
+            readTimeout = 4000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", defaultUa)
+        }
+        try {
+            if (conn.responseCode != 200) return emptyList()
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    } catch (_: Exception) {
+        ""
+    }.let { parseEngineSuggest(it) }
+
+    /** 百度 JSONP（handleSuggestion(...,"s":["词",...])）/ DuckDuckGo JSON 数组 */
+    private fun parseEngineSuggest(text: String): List<String> {
+        val out = ArrayList<String>()
+        when {
+            "handleSuggestion" in text -> {
+                val arr = Regex("""(?<="s":\[)(.*?)(?=\])""", RegexOption.DOT_MATCHES_ALL)
+                    .find(text)?.value ?: return emptyList()
+                Regex(""""([^"]+)"""").findAll(arr).take(5).forEach { out.add(it.groupValues[1]) }
+            }
+            text.trimStart().startsWith("[") -> {
+                Regex("""\[ *"([^"]+)"[^]]*\]""", RegexOption.DOT_MATCHES_ALL)
+                    .findAll(text).take(5).forEach { out.add(it.groupValues[1]) }
+            }
+        }
+        return out.filter { it.isNotBlank() }.distinct().take(5)
     }
 
     private fun setLockIcon(res: Int) {

@@ -11,6 +11,9 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import android.webkit.URLUtil
 
 /**
  * 基于系统 DownloadManager 的下载封装。
@@ -208,17 +211,31 @@ object DownloadHelper {
      * 把字节写进「下载」目录。Android 10+ 走 MediaStore（无需存储权限）；
      * 更老的系统写到应用专属的下载目录，同样不需要权限。
      */
-    fun saveBytes(ctx: Context, name: String, mime: String, bytes: ByteArray): Uri? {
+    fun saveBytes(ctx: Context, name: String, mime: String, bytes: ByteArray): Uri? =
+        saveMedia(ctx, name, mime, bytes, "download")
+
+    /**
+     * 通用媒体写入：kind = "download" 落「下载」目录，"image" 落 Pictures/CloudBrowser（相册可见）。
+     * Android 10+ 走 MediaStore 并显式指定 RELATIVE_PATH——不少 ROM（MIUI / OriginOS 等）
+     * 不写 RELATIVE_PATH 时插入会失败或把文件丢到集合根目录。
+     */
+    fun saveMedia(
+        ctx: Context, name: String, mime: String, bytes: ByteArray, kind: String
+    ): Uri? {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = ctx.contentResolver
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, name)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
+                val (collection, relPath) = when (kind) {
+                    "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Pictures/CloudBrowser"
+                    else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS
                 }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return null
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(collection, values) ?: return null
                 val out = resolver.openOutputStream(uri)
                 if (out == null) {
                     resolver.delete(uri, null, null)
@@ -226,11 +243,13 @@ object DownloadHelper {
                 }
                 out.use { it.write(bytes) }
                 values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 uri
             } else {
-                val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
+                val dir = ctx.getExternalFilesDir(
+                    if (kind == "image") Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+                ) ?: return null
                 dir.mkdirs()
                 var f = File(dir, name)
                 var n = 1
@@ -241,6 +260,30 @@ object DownloadHelper {
                 }
                 f.writeBytes(bytes)
                 Uri.fromFile(f)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 拉取一个 http(s) 资源（存图用），带 UA / Cookie / 体积上限；失败返回 null */
+    fun fetch(url: String, ua: String?, cookie: String?): ByteArray? {
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 30000
+                instanceFollowRedirects = true
+                if (!ua.isNullOrBlank()) setRequestProperty("User-Agent", ua)
+                if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                if (URLUtil.guessContentType(url) == null) setRequestProperty("Accept", "*/*")
+            }
+            try {
+                if (conn.responseCode != 200) return null
+                val len = conn.contentLengthLong
+                if (len > 40L * 1024 * 1024) return null
+                conn.inputStream.use { it.readBytes() }
+            } finally {
+                conn.disconnect()
             }
         } catch (_: Exception) {
             null
