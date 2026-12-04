@@ -2244,7 +2244,6 @@ $proceed
         ToolItem("⬇", "下载") { showDownloads() },
         ToolItem("🖼", if (prefs.getBoolean("noimage", false)) "显示图" else "无图") { toggleNoImage() },
         ToolItem("↗", "分享") { sharePage() },
-        ToolItem("☆", "加书签") { addBookmark() },
         ToolItem("🖥", if (prefs.getBoolean("desktop", false)) "手机版" else "电脑版") { toggleDesktop() },
         ToolItem("🛡", if (prefs.getBoolean("adblock", true)) "拦截开" else "拦截关") { toggleAdBlock() },
         ToolItem("📖", "阅读模式") { toggleReader() },
