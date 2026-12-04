@@ -1901,7 +1901,7 @@ $proceed
         val dialog = AlertDialog.Builder(ctx)
             .setTitle("标签页 (${tabs.size})")
             .setView(grid)
-            .setPositiveButton("新标签页") { _, _ -> addTab(home, incognito = st(web).incognito) }
+            .setPositiveButton("新标签页") { _, _ -> addTab(home) }
             .setNegativeButton("关闭", null)
             .create()
 
@@ -2248,7 +2248,7 @@ $proceed
         ToolItem("🛡", if (prefs.getBoolean("adblock", true)) "拦截开" else "拦截关") { toggleAdBlock() },
         ToolItem("📖", "阅读模式") { toggleReader() },
         ToolItem("🔍", "查找") { showFindBar() },
-        ToolItem("➕", "新标签") { addTab(home, incognito = st(web).incognito) },
+        ToolItem("➕", "新标签") { addTab(home) },
         ToolItem("⚙️", "设置") { showSettings() },
         ToolItem("🔎", "搜索引擎") { chooseEngine() },
         ToolItem("📜", "用户脚本") { editUserScript() },
